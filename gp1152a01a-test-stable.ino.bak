@@ -1,0 +1,196 @@
+// Futaba GP1152A01A 240x36 VFD 最小点灯テスト（8080 8bitパラレル）
+// 配線は表に従うこと。外部5V 2A以上を推奨。
+/*
+VFD GP1152A01A 20-pin FFC   →   Arduino UNO/Nano
+
+ 20 : D0  --------------------→  D2
+ 19 : D1  --------------------→  D3
+ 18 : D2  --------------------→  D4
+ 17 : D3  --------------------→  D5
+ 16 : D4  --------------------→  D6
+ 15 : D5  --------------------→  D7
+ 14 : D6  --------------------→  D8
+ 13 : D7  --------------------→  D9
+
+ 12 : GND --------------------→  GND
+
+ 11 : INT --------------------→  (未接続でOK)
+ 10 : WR  --------------------→  D10
+  9 : RD  --------------------→  D11（常時HIGH固定でも可）
+  8 : CS  --------------------→  D12
+  7 : C/D --------------------→  D13（H=Command / L=Data）
+
+ 6 : +5V ---------------------→  外部5V（1A以上）
+ 5 : +5V ---------------------→  外部5V
+ 4 : +5V ---------------------→  外部5V
+
+ 3 : GND ---------------------→  GND
+ 2 : GND ---------------------→  GND
+ 1 : NC
+*/
+
+#define FRAME_SIZE 1200  // VFDネイティブ1フレーム
+uint8_t frameBuf[FRAME_SIZE];
+
+const uint8_t PIN_D[8] = { 2, 3, 4, 5, 6, 7, 8, 9 };  // D0..D7
+const int PIN_WR = 10;
+const int PIN_RD = 11;
+const int PIN_CS = 12;
+const int PIN_CD = 13;
+
+inline void pulseWR() {
+  digitalWrite(PIN_WR, LOW);
+  delayMicroseconds(1);
+  digitalWrite(PIN_WR, HIGH);
+}
+
+void busWrite(uint8_t v, bool isCommand) {
+  digitalWrite(PIN_CD, isCommand ? HIGH : LOW);  // H:CMD / L:DATA
+  digitalWrite(PIN_CS, LOW);
+  // データセット
+  for (int i = 0; i < 8; i++) digitalWrite(PIN_D[i], (v >> i) & 1);
+  pulseWR();
+  digitalWrite(PIN_CS, HIGH);
+  // サイクルタイム >= 2us
+  delayMicroseconds(1);
+}
+
+void writeCmd(uint8_t c) {
+  busWrite(c, true);
+}
+void writeData(uint8_t d) {
+  busWrite(d, false);
+}
+
+void putPixel(int x, int y, bool on) {
+  if (x < 0 || x >= 240 || y < 0 || y >= 36) return;
+
+  uint8_t block = y / 8;  // 0..4
+  uint8_t bit = y % 8;    // 0..7
+
+  // ★ 決定版アドレス式 ★
+  uint16_t addr = (x * 8) + block;
+
+  // ビット位置（上がbit7? 下がbit0?）
+  // これは実機で判明済み → 上がbit7
+  uint8_t mask = 1 << (7 - bit);
+
+  // 今回は書きつぶし
+  uint8_t v = on ? mask : 0;
+
+  writeCmd(0x0E);
+  writeData(addr & 0xFF);
+  writeCmd(0x0F);
+  writeData(addr >> 8);
+
+  writeCmd(0x08);
+  writeData(v);
+}
+
+
+
+void fillScreen(uint8_t val) {
+  for (int x = 0; x < 240; x++) {
+    for (int y = 0; y < 36; y++) {
+
+      uint16_t addr = x * 36 + y;
+
+      writeCmd(0x0E);
+      writeData(addr & 0xFF);
+      writeCmd(0x0F);
+      writeData(addr >> 8);
+
+      writeCmd(0x08);
+      writeData(val);
+    }
+  }
+}
+
+void drawFrame1200(const uint8_t *buf) {
+  for (int x = 0; x < 240; x++) {
+    for (int block = 0; block < 5; block++) {
+
+      uint16_t addr = (x * 8) + block;   // ★決定版！
+
+      writeCmd(0x0E);
+      writeData(addr & 0xFF);
+      writeCmd(0x0F);
+      writeData(addr >> 8);
+
+      writeCmd(0x08);
+      writeData(buf[x * 5 + block]);
+    }
+  }
+}
+
+
+
+void setup() {
+  for (int i = 0; i < 8; i++) pinMode(PIN_D[i], OUTPUT);
+  pinMode(PIN_WR, OUTPUT);
+  pinMode(PIN_RD, OUTPUT);
+  pinMode(PIN_CS, OUTPUT);
+  pinMode(PIN_CD, OUTPUT);
+
+  digitalWrite(PIN_WR, HIGH);
+  digitalWrite(PIN_RD, HIGH);  // 読み出し使わないのでHIGH
+  digitalWrite(PIN_CS, HIGH);
+  digitalWrite(PIN_CD, HIGH);
+
+  delay(50);  // 電源安定待ち（内蔵DC/DC突入回復）
+
+  // --- 初期化 ---
+  // 内部機能設定: 14h -> 80h （必須）
+  writeCmd(0x14);
+  writeData(0x80);
+
+  // 輝度設定: 13h -> データ（0x64～0x14が有効。ここでは中間=0x32）
+  writeCmd(0x13);
+  writeData(0xff);
+
+  // 表示ON（画面1のみ）: 01h
+  writeCmd(0x01);
+
+  // R/Wアドレスを0x0000へ
+  writeCmd(0x0E);
+  writeData(0x00);  // 下位
+  writeCmd(0x0F);
+  writeData(0x00);  // 上位
+
+  fillScreen(0xff);
+  fillScreen(0x00);
+  putPixel(0, 0, true);
+  putPixel(239, 0, true);
+  putPixel(0, 35, true);
+  putPixel(239, 35, true);
+
+  Serial.begin(115200);
+}
+
+void loop() {
+  static int pos = 0;
+  static bool receiving = false;
+
+  while (Serial.available()) {
+    uint8_t b = Serial.read();
+
+    if (!receiving) {
+      // フレーム開始
+      if (b == 0xAA) {
+        receiving = true;
+        pos = 0;
+      }
+    }
+    else {
+      // フレームバイトを貯める
+      frameBuf[pos++] = b;
+
+      // 1200バイト揃った
+      if (pos >= FRAME_SIZE) {
+        receiving = false;
+        drawFrame1200(frameBuf);
+      }
+    }
+  }
+}
+
